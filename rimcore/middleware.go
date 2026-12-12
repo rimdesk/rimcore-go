@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -45,6 +46,8 @@ type grpcAuthMiddleware struct {
 	loggR         *logs.BeeLogger
 	authenticator Authenticator
 	resolver      ResourceResolver
+	tenancyMode   TenancyMode
+	membership    *cachingChecker
 }
 
 // UnaryRequestIDInterceptor returns a Connect interceptor that ensures each request
@@ -145,9 +148,15 @@ func (middleware *grpcAuthMiddleware) UnaryAuthZInterceptor(authZ AuthZ) connect
 	}
 }
 
-// UnaryTenantInterceptor returns a Connect interceptor that extracts and validates
-// the tenant ID from the X-Tenant-ID header and adds it to the request context.
-// Returns ErrMissingTenantHeader if the tenant ID header is missing.
+// UnaryTenantInterceptor returns a Connect interceptor that extracts the tenant ID
+// from the X-Tenant-ID header, checks that the caller may act in that tenant, and
+// adds it to the request context. Returns ErrMissingTenantHeader if the header is
+// missing.
+//
+// The membership check follows TENANCY.MODE (off, audit or enforce; enforce when
+// unset) and asks the tenant service at TENANT.URL, caching answers briefly.
+// Keycloak service accounts and routes without a verified token are not checked.
+// It must run after UnaryTokenInterceptor.
 func (middleware *grpcAuthMiddleware) UnaryTenantInterceptor() connect.UnaryInterceptorFunc {
 	return func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
@@ -159,10 +168,49 @@ func (middleware *grpcAuthMiddleware) UnaryTenantInterceptor() connect.UnaryInte
 				return nil, ErrMissingTenantHeader
 			}
 
+			if err := middleware.checkTenantMembership(ctx, req, tenantID); err != nil {
+				return nil, err
+			}
+
 			newCtx := context.WithValue(ctx, XTenantKey, tenantID)
 			return next(newCtx, req)
 		}
 	}
+}
+
+func (middleware *grpcAuthMiddleware) checkTenantMembership(ctx context.Context, req connect.AnyRequest, tenantID string) error {
+	if middleware.tenancyMode == TenancyModeOff || middleware.membership == nil {
+		return nil
+	}
+	procedure := req.Spec().Procedure
+	claims := claimsFromContext(ctx)
+	if claims == nil || claims.Id == "" {
+		// Public route: the token interceptor skipped it, so there is no caller to check.
+		middleware.loggR.Debug("UnaryTenantInterceptor: no verified caller for procedure=%s, membership not checked", procedure)
+		return nil
+	}
+	if isServiceAccount(claims) {
+		return nil
+	}
+
+	member, err := middleware.membership.isMember(ctx, claims.Id, req.Header().Get("Authorization"), tenantID)
+	if err != nil {
+		if middleware.tenancyMode == TenancyModeAudit {
+			middleware.loggR.Warn("tenancy audit: membership check failed user=%s tenant=%s procedure=%s error=%v", claims.Id, tenantID, procedure, err)
+			return nil
+		}
+		middleware.loggR.Error("tenancy: membership check failed user=%s tenant=%s procedure=%s error=%v", claims.Id, tenantID, procedure, err)
+		return connect.NewError(connect.CodeUnavailable, ErrMembershipCheckUnavailable)
+	}
+	if member {
+		return nil
+	}
+	if middleware.tenancyMode == TenancyModeAudit {
+		middleware.loggR.Warn("tenancy audit: would deny user=%s tenant=%s procedure=%s (not a member)", claims.Id, tenantID, procedure)
+		return nil
+	}
+	middleware.loggR.Warn("tenancy: denied user=%s tenant=%s procedure=%s (not a member)", claims.Id, tenantID, procedure)
+	return connect.NewError(connect.CodePermissionDenied, ErrNotTenantMember)
 }
 
 // UnaryTokenInterceptor returns a Connect interceptor that validates authentication tokens
@@ -357,5 +405,7 @@ func NewMiddleware(
 		resolver:      resolver,
 		authenticator: authenticator,
 		contextHelper: contextHelper,
+		tenancyMode:   TenancyModeFromEnv(),
+		membership:    newCachingChecker(NewTenantServiceMembershipChecker(os.Getenv(envTenantURL))),
 	}
 }

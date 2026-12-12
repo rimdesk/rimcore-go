@@ -153,6 +153,19 @@ func (claim OrganizationsClaim) Aliases() []string {
 	return aliases
 }
 
+// IDs returns the organization ids in the claim. Keycloak only includes them
+// when the organization mapper has "Add organization id" switched on; a claim
+// that lists aliases only yields no ids.
+func (claim OrganizationsClaim) IDs() []string {
+	ids := make([]string, 0, len(claim.Items))
+	for _, item := range claim.Items {
+		if item.ID != "" {
+			ids = append(ids, item.ID)
+		}
+	}
+	return ids
+}
+
 func (u UserAuthClaims) GetRole() string {
 	// Filter out all keycloak default and service roles
 	roles := make([]string, 0)
