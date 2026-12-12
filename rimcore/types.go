@@ -267,15 +267,6 @@ type Authenticator interface {
 	ValidateTokenMiddleware(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error)
 }
 
-// ResourceResolver defines the interface for resolving procedure names to authorization resources and actions.
-// It maps Connect RPC procedure names to their corresponding resource and action identifiers
-// used in the authorization policy enforcement.
-type ResourceResolver interface {
-	// Resolve takes a procedure name and returns the associated resource and action strings
-	// used for authorization checks. Returns (resource, action) tuple.
-	Resolve(procedure string) (string, string, string, error)
-}
-
 // Middleware defines the interface for HTTP and RPC middleware components.
 // It provides methods for CORS handling, request logging, health checking,
 // token validation, and tenant context extraction for both HTTP and Connect RPC services.
@@ -290,25 +281,10 @@ type Middleware interface {
 	UnaryTokenInterceptor(...string) connect.UnaryInterceptorFunc
 	// UnaryTenantInterceptor returns a Connect RPC interceptor that extracts and validates tenant context
 	UnaryTenantInterceptor() connect.UnaryInterceptorFunc
-	// UnaryAuthZInterceptor returns a Connect RPC interceptor that enforces authorization policies
-	// using the provided AuthZ enforcer to validate user permissions for requested resources and actions
-	UnaryAuthZInterceptor(enforcer AuthZ) connect.UnaryInterceptorFunc
 	// UnaryTracingInterceptor returns a Connect RPC interceptor that provides OpenTelemetry tracing instrumentation
 	// for distributed tracing and observability of RPC calls across services.
 	UnaryTracingInterceptor() *otelconnect.Interceptor
 	// UnaryRequestIDInterceptor returns a Connect RPC interceptor that generates and injects a unique request ID
 	// into the context for tracking and correlating requests across distributed services.
 	UnaryRequestIDInterceptor() connect.UnaryInterceptorFunc
-}
-
-// AuthZ defines the interface for authorization policy enforcement.
-// It provides methods to check user permissions against resources and actions
-// and to load authorization policies from a data source using the Casbin framework.
-type AuthZ interface {
-	// HasPermission checks if the user identified by userClaims has permission to perform
-	// the specified action on the given resource. Returns true if allowed, false otherwise.
-	HasPermission(userClaims *UserAuthClaims, tenant, domain, resource, action string) (bool, error)
-	// Load initializes the authorization enforcer by loading the policy model and rules.
-	// It enables auto-save and logging features for the enforcer.
-	Load() error
 }

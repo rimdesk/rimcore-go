@@ -11,12 +11,12 @@
 //
 // Example usage:
 //
-//	middleware := NewMiddleware(authenticator, logger, contextHelper, resolver)
+//	middleware := NewMiddleware(authenticator, logger, contextHelper)
 //	interceptors := connect.WithInterceptors(
 //	    middleware.UnaryLoggingInterceptor(),
 //	    middleware.UnaryTokenInterceptor("/public.routes"),
 //	    middleware.UnaryTenantInterceptor(),
-//	    middleware.UnaryAuthZInterceptor(authZ),
+//	    rimcore.NewPermissionAuthZ(v1.Permissions, logger).UnaryPermissionInterceptor(),
 //	)
 package rimcore
 
@@ -45,7 +45,6 @@ type grpcAuthMiddleware struct {
 	contextHelper ContextHelper
 	loggR         *logs.BeeLogger
 	authenticator Authenticator
-	resolver      ResourceResolver
 	tenancyMode   TenancyMode
 	membership    *cachingChecker
 }
@@ -97,55 +96,6 @@ func (middleware *grpcAuthMiddleware) UnaryTracingInterceptor() *otelconnect.Int
 	}
 
 	return interceptor
-}
-
-// UnaryAuthZInterceptor returns a Connect interceptor that performs authorization
-// checks for gRPC requests. It verifies that the authenticated user has permission
-// to perform the requested action on the specified resource.
-//
-// The interceptor:
-//  1. Extracts user claims and tenant ID from the request context
-//  2. Resolves the domain, resource, and action from the procedure name
-//  3. Checks if the user has the required permission via the provided AuthZ service
-//  4. Returns CodePermissionDenied if the user lacks permission
-//  5. Returns CodeInternal if resolution or permission check fails
-//
-// This interceptor should be placed after UnaryTokenInterceptor and UnaryTenantInterceptor
-// in the interceptor chain to ensure user claims and tenant context are available.
-//
-// Parameters:
-//   - authZ: Authorization service for permission checks
-//
-// Returns a UnaryInterceptorFunc that enforces authorization policies.
-func (middleware *grpcAuthMiddleware) UnaryAuthZInterceptor(authZ AuthZ) connect.UnaryInterceptorFunc {
-	return func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			middleware.loggR.Debug("UnaryAuthZInterceptor: checking authorization for procedure=%s", req.Spec().Procedure)
-			claims := middleware.contextHelper.GetUserClaims(ctx)
-			tenant, _ := middleware.contextHelper.GetTenant(ctx)
-
-			middleware.loggR.Debug("UnaryAuthZInterceptor: user claims retrieved, userID=%s", claims.ID)
-			domain, resource, action, err := middleware.resolver.Resolve(req.Spec().Procedure)
-			if err != nil {
-				middleware.loggR.Debug("UnaryAuthZInterceptor: failed to resolve resource for procedure=%s, error=%v", req.Spec().Procedure, err)
-				return nil, connect.NewError(connect.CodeInternal, err)
-			}
-			middleware.loggR.Debug("UnaryAuthZInterceptor: resolved resource=%s, action=%s for procedure=%s", resource, action, req.Spec().Procedure)
-
-			hasPermission, err := authZ.HasPermission(claims, tenant, domain, resource, action)
-			if err != nil {
-				middleware.loggR.Debug("UnaryAuthZInterceptor: permission check failed, error=%v", err)
-				return nil, connect.NewError(connect.CodeInternal, err)
-			}
-			middleware.loggR.Debug("UnaryAuthZInterceptor: permission check result, hasPermission=%v for userID=%s, resource=%s, action=%s", hasPermission, claims.ID, resource, action)
-
-			if !hasPermission {
-				return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("user does not have permission to perform action %s on resource %s", action, resource))
-			}
-
-			return next(ctx, req)
-		}
-	}
 }
 
 // UnaryTenantInterceptor returns a Connect interceptor that extracts the tenant ID
@@ -394,15 +344,18 @@ func sanitize(v interface{}, sensitiveFields map[string]struct{}) interface{} {
 // NewMiddleware creates and returns a new Middleware instance with the provided
 // authenticator, logger, and context helper. The returned middleware can be used
 // to configure gRPC service interceptors for authentication, logging, and CORS handling.
+//
+// A fourth argument is accepted and ignored so existing callers that pass nil
+// keep compiling; it was the Casbin resource resolver, removed in favour of
+// NewPermissionAuthZ.
 func NewMiddleware(
 	authenticator Authenticator,
 	logger *logs.BeeLogger,
 	contextHelper ContextHelper,
-	resolver ResourceResolver,
+	_ ...any,
 ) Middleware {
 	return &grpcAuthMiddleware{
 		loggR:         logger,
-		resolver:      resolver,
 		authenticator: authenticator,
 		contextHelper: contextHelper,
 		tenancyMode:   TenancyModeFromEnv(),
