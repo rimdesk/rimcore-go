@@ -122,6 +122,13 @@ func TestPermissionAuthZModes(t *testing.T) {
 	if err := call(AuthZModeOff); err != nil {
 		t.Fatalf("off should allow, got %v", err)
 	}
+
+	// Public routes reach the interceptor without claims and are not checked.
+	interceptor := newPermissionAuthZ(source, testPermissions, AuthZModeEnforce, nil).UnaryPermissionInterceptor()
+	handler := interceptor(func(context.Context, connect.AnyRequest) (connect.AnyResponse, error) { return nil, nil })
+	if _, err := handler(context.Background(), &fakeRequest{Request: connect.NewRequest(&emptypb.Empty{}), procedure: "/svc/Read"}); err != nil {
+		t.Fatalf("public route should pass, got %v", err)
+	}
 }
 
 type fakeRequest struct {

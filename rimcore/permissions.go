@@ -160,14 +160,20 @@ func (authz *PermissionAuthZ) Mode() AuthZMode { return authz.mode }
 
 // UnaryPermissionInterceptor enforces the annotations. Run it after the token
 // and tenant interceptors:
+//   - procedures in skip, and calls without user claims (public routes the
+//     token interceptor let through), are not checked;
 //   - procedures without an annotation are denied;
 //   - platform service accounts are allowed;
 //   - *:*:system codes are for service accounts only;
 //   - otherwise the caller must hold the code in the tenant (wildcards count).
-func (authz *PermissionAuthZ) UnaryPermissionInterceptor() connect.UnaryInterceptorFunc {
+func (authz *PermissionAuthZ) UnaryPermissionInterceptor(skip ...string) connect.UnaryInterceptorFunc {
+	skipped := make(map[string]bool, len(skip))
+	for _, procedure := range skip {
+		skipped[procedure] = true
+	}
 	return func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			if authz.mode == AuthZModeOff {
+			if authz.mode == AuthZModeOff || skipped[req.Spec().Procedure] || claimsFromContext(ctx) == nil {
 				return next(ctx, req)
 			}
 			err := authz.Check(ctx, req.Spec().Procedure, req.Header().Get("Authorization"))
