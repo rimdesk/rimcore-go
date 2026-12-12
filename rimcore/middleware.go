@@ -11,12 +11,12 @@
 //
 // Example usage:
 //
-//	middleware := NewMiddleware(authenticator, logger, contextHelper, resolver)
+//	middleware := NewMiddleware(authenticator, logger, contextHelper)
 //	interceptors := connect.WithInterceptors(
 //	    middleware.UnaryLoggingInterceptor(),
 //	    middleware.UnaryTokenInterceptor("/public.routes"),
 //	    middleware.UnaryTenantInterceptor(),
-//	    middleware.UnaryAuthZInterceptor(authZ),
+//	    rimcore.NewPermissionAuthZ(v1.Permissions, logger).UnaryPermissionInterceptor(),
 //	)
 package rimcore
 
@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -44,7 +45,8 @@ type grpcAuthMiddleware struct {
 	contextHelper ContextHelper
 	loggR         *logs.BeeLogger
 	authenticator Authenticator
-	resolver      ResourceResolver
+	tenancyMode   TenancyMode
+	membership    *cachingChecker
 }
 
 // UnaryRequestIDInterceptor returns a Connect interceptor that ensures each request
@@ -96,58 +98,15 @@ func (middleware *grpcAuthMiddleware) UnaryTracingInterceptor() *otelconnect.Int
 	return interceptor
 }
 
-// UnaryAuthZInterceptor returns a Connect interceptor that performs authorization
-// checks for gRPC requests. It verifies that the authenticated user has permission
-// to perform the requested action on the specified resource.
+// UnaryTenantInterceptor returns a Connect interceptor that extracts the tenant ID
+// from the X-Tenant-ID header, checks that the caller may act in that tenant, and
+// adds it to the request context. Returns ErrMissingTenantHeader if the header is
+// missing.
 //
-// The interceptor:
-//  1. Extracts user claims and tenant ID from the request context
-//  2. Resolves the domain, resource, and action from the procedure name
-//  3. Checks if the user has the required permission via the provided AuthZ service
-//  4. Returns CodePermissionDenied if the user lacks permission
-//  5. Returns CodeInternal if resolution or permission check fails
-//
-// This interceptor should be placed after UnaryTokenInterceptor and UnaryTenantInterceptor
-// in the interceptor chain to ensure user claims and tenant context are available.
-//
-// Parameters:
-//   - authZ: Authorization service for permission checks
-//
-// Returns a UnaryInterceptorFunc that enforces authorization policies.
-func (middleware *grpcAuthMiddleware) UnaryAuthZInterceptor(authZ AuthZ) connect.UnaryInterceptorFunc {
-	return func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			middleware.loggR.Debug("UnaryAuthZInterceptor: checking authorization for procedure=%s", req.Spec().Procedure)
-			claims := middleware.contextHelper.GetUserClaims(ctx)
-			tenant, _ := middleware.contextHelper.GetTenant(ctx)
-
-			middleware.loggR.Debug("UnaryAuthZInterceptor: user claims retrieved, userID=%s", claims.ID)
-			domain, resource, action, err := middleware.resolver.Resolve(req.Spec().Procedure)
-			if err != nil {
-				middleware.loggR.Debug("UnaryAuthZInterceptor: failed to resolve resource for procedure=%s, error=%v", req.Spec().Procedure, err)
-				return nil, connect.NewError(connect.CodeInternal, err)
-			}
-			middleware.loggR.Debug("UnaryAuthZInterceptor: resolved resource=%s, action=%s for procedure=%s", resource, action, req.Spec().Procedure)
-
-			hasPermission, err := authZ.HasPermission(claims, tenant, domain, resource, action)
-			if err != nil {
-				middleware.loggR.Debug("UnaryAuthZInterceptor: permission check failed, error=%v", err)
-				return nil, connect.NewError(connect.CodeInternal, err)
-			}
-			middleware.loggR.Debug("UnaryAuthZInterceptor: permission check result, hasPermission=%v for userID=%s, resource=%s, action=%s", hasPermission, claims.ID, resource, action)
-
-			if !hasPermission {
-				return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("user does not have permission to perform action %s on resource %s", action, resource))
-			}
-
-			return next(ctx, req)
-		}
-	}
-}
-
-// UnaryTenantInterceptor returns a Connect interceptor that extracts and validates
-// the tenant ID from the X-Tenant-ID header and adds it to the request context.
-// Returns ErrMissingTenantHeader if the tenant ID header is missing.
+// The membership check follows TENANCY.MODE (off, audit or enforce; enforce when
+// unset) and asks the tenant service at TENANT.URL, caching answers briefly.
+// Keycloak service accounts and routes without a verified token are not checked.
+// It must run after UnaryTokenInterceptor.
 func (middleware *grpcAuthMiddleware) UnaryTenantInterceptor() connect.UnaryInterceptorFunc {
 	return func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
@@ -159,10 +118,49 @@ func (middleware *grpcAuthMiddleware) UnaryTenantInterceptor() connect.UnaryInte
 				return nil, ErrMissingTenantHeader
 			}
 
+			if err := middleware.checkTenantMembership(ctx, req, tenantID); err != nil {
+				return nil, err
+			}
+
 			newCtx := context.WithValue(ctx, XTenantKey, tenantID)
 			return next(newCtx, req)
 		}
 	}
+}
+
+func (middleware *grpcAuthMiddleware) checkTenantMembership(ctx context.Context, req connect.AnyRequest, tenantID string) error {
+	if middleware.tenancyMode == TenancyModeOff || middleware.membership == nil {
+		return nil
+	}
+	procedure := req.Spec().Procedure
+	claims := claimsFromContext(ctx)
+	if claims == nil || claims.Id == "" {
+		// Public route: the token interceptor skipped it, so there is no caller to check.
+		middleware.loggR.Debug("UnaryTenantInterceptor: no verified caller for procedure=%s, membership not checked", procedure)
+		return nil
+	}
+	if isServiceAccount(claims) {
+		return nil
+	}
+
+	member, err := middleware.membership.isMember(ctx, claims.Id, req.Header().Get("Authorization"), tenantID)
+	if err != nil {
+		if middleware.tenancyMode == TenancyModeAudit {
+			middleware.loggR.Warn("tenancy audit: membership check failed user=%s tenant=%s procedure=%s error=%v", claims.Id, tenantID, procedure, err)
+			return nil
+		}
+		middleware.loggR.Error("tenancy: membership check failed user=%s tenant=%s procedure=%s error=%v", claims.Id, tenantID, procedure, err)
+		return connect.NewError(connect.CodeUnavailable, ErrMembershipCheckUnavailable)
+	}
+	if member {
+		return nil
+	}
+	if middleware.tenancyMode == TenancyModeAudit {
+		middleware.loggR.Warn("tenancy audit: would deny user=%s tenant=%s procedure=%s (not a member)", claims.Id, tenantID, procedure)
+		return nil
+	}
+	middleware.loggR.Warn("tenancy: denied user=%s tenant=%s procedure=%s (not a member)", claims.Id, tenantID, procedure)
+	return connect.NewError(connect.CodePermissionDenied, ErrNotTenantMember)
 }
 
 // UnaryTokenInterceptor returns a Connect interceptor that validates authentication tokens
@@ -346,16 +344,21 @@ func sanitize(v interface{}, sensitiveFields map[string]struct{}) interface{} {
 // NewMiddleware creates and returns a new Middleware instance with the provided
 // authenticator, logger, and context helper. The returned middleware can be used
 // to configure gRPC service interceptors for authentication, logging, and CORS handling.
+//
+// A fourth argument is accepted and ignored so existing callers that pass nil
+// keep compiling; it was the Casbin resource resolver, removed in favour of
+// NewPermissionAuthZ.
 func NewMiddleware(
 	authenticator Authenticator,
 	logger *logs.BeeLogger,
 	contextHelper ContextHelper,
-	resolver ResourceResolver,
+	_ ...any,
 ) Middleware {
 	return &grpcAuthMiddleware{
 		loggR:         logger,
-		resolver:      resolver,
 		authenticator: authenticator,
 		contextHelper: contextHelper,
+		tenancyMode:   TenancyModeFromEnv(),
+		membership:    newCachingChecker(NewTenantServiceMembershipChecker(os.Getenv(envTenantURL))),
 	}
 }

@@ -163,6 +163,7 @@ func (u UserAuthClaims) String() string {
 //Exceptions
 
 var ErrMissingTenantHeader = connect.NewError(connect.CodeInvalidArgument, errors.New("x-tenant-id is required in the header"))
+var ErrNotTenantMember = errors.New("you are not a member of this tenant")
 var ErrFailedParsingTokenClaims = connect.NewError(connect.CodeInvalidArgument, errors.New("token claims could not be parsed"))
 var ErrInvalidToken = connect.NewError(connect.CodeUnauthenticated, errors.New("invalid token"))
 var ErrMissingOrInvalidToken = connect.NewError(connect.CodeUnauthenticated, errors.New("missing or invalid token"))
@@ -262,7 +263,7 @@ func (helper *contextHelper) GetAccessToken(request connect.AnyRequest) (string,
 //	claims := helper.GetUserClaims(ctx)
 //	log.Printf("User ID: %s", claims.UserId)
 func (helper *contextHelper) GetUserClaims(ctx context.Context) *UserAuthClaims {
-	userClaims := ctx.Value(ContextKeyUser).(*UserAuthClaims)
+	userClaims, _ := ctx.Value(ContextKeyUser).(*UserAuthClaims)
 	return userClaims
 }
 
@@ -291,12 +292,16 @@ func (helper *contextHelper) GetTenant(ctx context.Context) (string, error) {
 		}
 	}
 
-	organizations, err := helper.GetOrganizations(ctx)
-	if err == nil && len(organizations) == 1 {
-		return organizations[0], nil
-	}
-	if err == nil && len(organizations) > 1 {
-		return "", errors.New("multiple organizations found in token; x-tenant-id header is required")
+	// Tenant ids are Keycloak organization ids, so the fallback uses the
+	// organization id from the token, never its alias (a slug of the name).
+	if claims := helper.GetUserClaims(ctx); claims != nil {
+		ids := claims.Organization.IDs()
+		if len(ids) == 1 {
+			return ids[0], nil
+		}
+		if len(ids) > 1 {
+			return "", errors.New("multiple organizations found in token; x-tenant-id header is required")
+		}
 	}
 
 	// Fallback to gRPC metadata (for backward compatibility with gRPC)
