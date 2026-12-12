@@ -165,6 +165,7 @@ func (authz *PermissionAuthZ) Mode() AuthZMode { return authz.mode }
 //   - procedures without an annotation are denied;
 //   - platform service accounts are allowed;
 //   - *:*:system codes are for service accounts only;
+//   - *:self:* codes (the caller's own data) are allowed for every member;
 //   - otherwise the caller must hold the code in the tenant (wildcards count).
 func (authz *PermissionAuthZ) UnaryPermissionInterceptor(skip ...string) connect.UnaryInterceptorFunc {
 	skipped := make(map[string]bool, len(skip))
@@ -207,6 +208,12 @@ func (authz *PermissionAuthZ) Check(ctx context.Context, procedure, authorizatio
 	code := permission.GetDomain() + ":" + permission.GetResource() + ":" + permission.GetAction()
 	if permission.GetAction() == "system" {
 		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("%w: %s is for platform service accounts only", ErrPermissionDenied, code))
+	}
+	// <domain>:self:<action> covers the caller's own data (their notifications,
+	// their profile). Every member holds it; the tenant interceptor has
+	// already checked membership.
+	if permission.GetResource() == "self" {
+		return nil
 	}
 	tenantID, _ := ctx.Value(XTenantKey).(string)
 	if tenantID == "" {

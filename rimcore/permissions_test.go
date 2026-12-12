@@ -29,6 +29,7 @@ var testPermissions = map[string]*commonv1.Permission{
 	"/svc/Read":   {Domain: "inventory", Resource: "item", Action: "read"},
 	"/svc/Write":  {Domain: "inventory", Resource: "item", Action: "update"},
 	"/svc/System": {Domain: "inventory", Resource: "item", Action: "system"},
+	"/svc/Mine":   {Domain: "notification", Resource: "self", Action: "read"},
 }
 
 func userCtx(id, username, tenant string) context.Context {
@@ -50,6 +51,7 @@ func TestPermissionAuthZCheck(t *testing.T) {
 		{"wildcard", userCtx("u1", "alice", "t2"), "/svc/Write", 0},
 		{"system denied to users", userCtx("u1", "alice", "t2"), "/svc/System", connect.CodePermissionDenied},
 		{"service account", userCtx("s1", "service-account-tenant", "t1"), "/svc/System", 0},
+		{"self is implicit", userCtx("u1", "alice", "t1"), "/svc/Mine", 0},
 		{"unannotated", userCtx("u1", "alice", "t2"), "/svc/Other", connect.CodePermissionDenied},
 		{"no claims", context.Background(), "/svc/Read", connect.CodeUnauthenticated},
 	}
